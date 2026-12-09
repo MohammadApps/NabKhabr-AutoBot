@@ -1,8 +1,8 @@
-
 name: NabKhabr Auto Publisher
 
 on:
   schedule:
+    # GitHub Actions supports scheduled workflows no more frequently than every 5 minutes.
     - cron: "*/5 * * * *"
   workflow_dispatch:
 
@@ -16,7 +16,8 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # GitHub's maximum supported job timeout is 360 minutes (6 hours).
+    timeout-minutes: 360
 
     steps:
       - name: Check out the default branch
