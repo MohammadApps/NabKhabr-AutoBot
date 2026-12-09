@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import calendar
 import html
+import ipaddress
 import json
 import logging
 import os
@@ -18,7 +19,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 import feedparser
@@ -39,9 +40,10 @@ HTTP_TIMEOUT = (10, 22)
 TELEGRAM_API = "https://api.telegram.org"
 CHANNEL_URL = "https://t.me/Nabkhabr"
 POST_DELAY_SECONDS = 1
+MAX_IMAGE_URL_LENGTH = 2048
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; NabKhabrNewsBot/3.0; +https://t.me/Nabkhabr)"
+    "User-Agent": "Mozilla/5.0 (compatible; NabKhabrNewsBot/3.1; +https://t.me/Nabkhabr)"
 }
 
 # These Persian feeds were reachable in the previous diagnostic run.
@@ -50,7 +52,7 @@ RSS_FEEDS: tuple[tuple[str, str], ...] = (
     ("https://www.digiato.com/feed", "دیجیاتو"),
     ("https://www.isna.ir/rss", "ایسنا"),
     (
-        "https://news.google.com/rss/search?q=%D9%81%D9%86%D8%A7%D9%88%D8%B1%DB%8C+OR+%D9%87%D9%88%D8%B4+%D9%85%D8%B5%D9%86%D9%88%D8%B9%DB%8C+OR+%D8%A7%DB%8C%D9%86%D8%AA%D8%B1%D9%86%D8%AA+OR+%D8%A7%D9%82%D8%AA%D8%B5%D8%A7%D8%AF+OR+%D8%A7%DB%8C%D8%B1%D8%A7%D9%86&hl=fa&gl=IR&ceid=IR:fa",
+        "https://news.google.com/rss/search?q=%D9%81%D9%86%D8%A7%D9%88%D8%B1%DB%8C+OR+%D9%87%D9%88%D8%B4+%D9%85%D8%B5%D9%86%D9%88%D8%B9%DB%8C+OR+%D8%A7%DB%8C%D9%86%D8%AA%D8%B1%D9%86%D8%AA+OR+%D8%A7%D9%82%D8%AA%D8%B5%D8%A7%D8%AF+OR+%D8%A7%DB%8C%D8%B1%D8%A7%D9%86+OR+%D8%B1%D9%88%D8%A7%D9%86%D8%B4%D9%86%D8%A7%D8%B3%DB%8C+OR+%D9%BE%DA%98%D9%88%D9%87%D8%B4+%D8%B9%D9%84%D9%85%DB%8C+OR+%DA%A9%D8%B4%D9%81+%D8%B9%D9%84%D9%85%DB%8C&hl=fa&gl=IR&ceid=IR:fa",
         "گوگل‌نیوز",
     ),
 )
@@ -211,7 +213,15 @@ def fetch_news(state: dict[str, Any]) -> list[dict[str, Any]]:
             for entry in parsed.entries[:MAX_ITEMS_PER_FEED]:
                 title = clean_text(entry.get("title", ""))
                 link = canonical_url(entry.get("link", ""))
-                summary = clean_text(entry.get("summary", "") or entry.get("description", ""))
+                raw_summary = entry.get("summary", "") or entry.get("description", "")
+                if not raw_summary and entry.get("content"):
+                    raw_summary = " ".join(
+                        str(part.get("value", ""))
+                        for part in entry.get("content", [])
+                        if isinstance(part, dict)
+                    )
+                summary = clean_text(raw_summary)
+                media = extract_media(entry)
                 if not title or not link or link in posted or link in seen_urls:
                     continue
 
@@ -238,6 +248,7 @@ def fetch_news(state: dict[str, Any]) -> list[dict[str, Any]]:
                         "summary": summary[:2200],
                         "source": source,
                         "published_ts": published_ts,
+                        "media": media,
                     }
                 )
                 accepted += 1
@@ -256,11 +267,13 @@ def fetch_news(state: dict[str, Any]) -> list[dict[str, Any]]:
 
 def category_for(item: dict[str, Any]) -> str:
     text = f"{item.get('title', '')} {item.get('summary', '')}".casefold()
+    # AI is checked first so "هوش مصنوعی" is not misclassified as psychology.
     categories = [
-        ("هوش مصنوعی", ("هوش مصنوعی", " artificial intelligence", " ai ", "chatgpt", "چت‌جی‌پی‌تی", "مدل زبانی")),
+        ("هوش مصنوعی", ("هوش مصنوعی", "artificial intelligence", "chatgpt", "چت‌جی‌پی‌تی", "مدل زبانی", "مدل مولد")),
+        ("روان‌شناسی", ("روانشناسی", "روان‌شناسی", "رضایت از زندگی", "معاشرت", "رفتار انسان", "سلامت روان", "ذهن انسان", "باهوش", "تنهایی")),
+        ("علم و پژوهش", ("دانشمند", "پژوهش", "تحقیق", "مطالعه", "محقق", "آزمایشگاه", "کشف علمی", "فضا", "ناسا", "علمی")),
         ("فناوری", ("فناوری", "تکنولوژی", "گوشی", "موبایل", "نرم‌افزار", "سخت‌افزار", "اینترنت", "اپلیکیشن", "چیپ", "پردازنده")),
         ("اقتصاد", ("اقتصاد", "تورم", "بازار", "بورس", "قیمت", "دلار", "بانک", "سرمایه‌گذاری")),
-        ("علم و دانش", ("دانشمند", "پژوهش", "تحقیق", "فضا", "ناسا", "علمی", "کشف", "آزمایشگاه")),
         ("جهان", ("جهان", "آمریکا", "اروپا", "چین", "روسیه", "انتخابات", "بین‌الملل")),
     ]
     for category, keywords in categories:
@@ -268,6 +281,130 @@ def category_for(item: dict[str, Any]) -> str:
             return category
     return "خبر روز"
 
+
+def safe_media_url(value: Any) -> str:
+    """Accept only public HTTPS media URLs; do not fetch arbitrary local URLs."""
+    try:
+        url = str(value or "").strip()
+        if not url or len(url) > MAX_IMAGE_URL_LENGTH:
+            return ""
+        parts = urlsplit(url)
+        if parts.scheme.lower() != "https" or not parts.hostname or parts.username or parts.password:
+            return ""
+        host = parts.hostname.rstrip(".").lower()
+        if host in {"localhost", "localhost.localdomain"} or host.endswith((".local", ".internal")):
+            return ""
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            address = None
+        if address is not None and not address.is_global:
+            return ""
+        return urlunsplit(("https", parts.netloc, parts.path, parts.query, ""))
+    except (TypeError, ValueError):
+        return ""
+
+
+def extract_media(entry: Any) -> dict[str, str] | None:
+    """Use media explicitly exposed by RSS; do not crawl arbitrary web pages."""
+    candidates: list[tuple[str, str]] = []
+
+    def add(url: Any, mime: Any = "") -> None:
+        clean_url = safe_media_url(url)
+        if clean_url:
+            candidates.append((clean_url, str(mime or "").lower().split(";")[0].strip()))
+
+    for media in entry.get("media_content", []) or []:
+        if isinstance(media, dict):
+            add(media.get("url") or media.get("href"), media.get("type"))
+    for media in entry.get("enclosures", []) or []:
+        if isinstance(media, dict):
+            add(media.get("href") or media.get("url"), media.get("type"))
+    for media in entry.get("links", []) or []:
+        if isinstance(media, dict) and str(media.get("rel", "")).lower() == "enclosure":
+            add(media.get("href") or media.get("url"), media.get("type"))
+    for media in entry.get("media_thumbnail", []) or []:
+        if isinstance(media, dict):
+            add(media.get("url") or media.get("href"), "image/jpeg")
+
+    # Some feeds put the lead image directly in the RSS HTML description.
+    for field in ("summary_detail", "description_detail"):
+        detail = entry.get(field) or {}
+        raw_html = detail.get("value", "") if isinstance(detail, dict) else ""
+        pattern = r"(?is)<img\b[^>]*?\b(?:src|data-src)\s*=\s*[\"']([^\"']+)[\"']"
+        for match in re.findall(pattern, str(raw_html))[:2]:
+            add(html.unescape(match), "image")
+
+    # Prefer MP4 video if a feed declares one; otherwise use its first image.
+    for url, mime in candidates:
+        path = urlsplit(url).path.lower()
+        suffix = path.rsplit(".", 1)[-1] if "." in path else ""
+        if mime == "video/mp4" or suffix == "mp4":
+            return {"type": "video", "url": url}
+    for url, mime in candidates:
+        path = urlsplit(url).path.lower()
+        suffix = path.rsplit(".", 1)[-1] if "." in path else ""
+        if mime == "image/gif" or suffix == "gif":
+            return {"type": "animation", "url": url}
+        if mime in {"image/jpeg", "image/png", "image/webp"} or suffix in {"jpg", "jpeg", "png", "webp"}:
+            return {"type": "photo", "url": url}
+    return None
+
+
+def discover_article_media(article_url: str) -> dict[str, str] | None:
+    """Try the article's own Open Graph image/video metadata as a fallback."""
+    safe_url = safe_media_url(article_url)
+    if not safe_url:
+        return None
+    try:
+        with requests.get(
+            safe_url,
+            headers=HEADERS,
+            timeout=(4, 7),
+            allow_redirects=True,
+            stream=True,
+        ) as response:
+            response.raise_for_status()
+            content_type = str(response.headers.get("Content-Type", "")).lower()
+            if "html" not in content_type:
+                return None
+            chunks = bytearray()
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                if not chunk:
+                    continue
+                chunks.extend(chunk)
+                if len(chunks) >= 512 * 1024:
+                    break
+            markup = bytes(chunks).decode(response.encoding or "utf-8", errors="replace")
+            tags = re.findall(r"(?is)<meta\b[^>]*>", markup)
+            metadata: dict[str, str] = {}
+            for tag in tags:
+                attrs = {
+                    key.lower(): html.unescape(value)
+                    for key, _, value in re.findall(r"([\w:-]+)\s*=\s*([\"'])(.*?)\2", tag)
+                }
+                key = (attrs.get("property") or attrs.get("name") or "").lower()
+                content = attrs.get("content", "").strip()
+                if key and content and key not in metadata:
+                    metadata[key] = content
+            video_url = metadata.get("og:video:secure_url") or metadata.get("og:video")
+            if video_url:
+                absolute = safe_media_url(urljoin(response.url, video_url))
+                path = urlsplit(absolute).path.lower() if absolute else ""
+                if absolute and path.endswith(".mp4"):
+                    return {"type": "video", "url": absolute}
+            image_url = (
+                metadata.get("og:image:secure_url")
+                or metadata.get("og:image")
+                or metadata.get("twitter:image")
+            )
+            if image_url:
+                absolute = safe_media_url(urljoin(response.url, image_url))
+                if absolute:
+                    return {"type": "photo", "url": absolute}
+    except (requests.RequestException, UnicodeError, ValueError) as exc:
+        log.info("تصویر شاخص خبر از صفحهٔ منبع دریافت نشد (%s).", type(exc).__name__)
+    return None
 
 def trim_summary(value: str, limit: int = 560) -> str:
     text = clean_text(value)
@@ -294,33 +431,102 @@ def published_label(timestamp: int | float) -> str:
         return ""
 
 
-def format_post(item: dict[str, Any], summary: str | None = None) -> str:
-    """Build a clean Persian post; no AI is needed and nothing is invented."""
-    title = html.escape(clean_text(item.get("title", "خبر تازه")))
+def shorten_text(value: str, limit: int) -> str:
+    text = clean_text(value)
+    if len(text) <= limit:
+        return text
+    clipped = text[:limit]
+    boundaries = [clipped.rfind(mark) for mark in (". ", "؟ ", "! ", "؛ ", "… ")]
+    boundary = max(boundaries)
+    if boundary >= int(limit * 0.55):
+        clipped = clipped[: boundary + 1]
+    else:
+        clipped = clipped.rsplit(" ", 1)[0]
+    return clipped.rstrip(" ،؛:.-") + "…"
+
+
+def editorial_intro(item: dict[str, Any]) -> str:
+    text = f"{item.get('title', '')} {item.get('summary', '')}".casefold()
+    if any(word in text for word in ("پژوهش", "تحقیق", "مطالعه", "محقق", "دانشمندان", "یافته‌ها")):
+        return "طبق یافته‌های یک پژوهش تازه"
+    if category_for(item) == "روان‌شناسی":
+        return "نکته‌ای تازه دربارهٔ ذهن و رفتار انسان"
+    if category_for(item) == "هوش مصنوعی":
+        return "تازه‌ترین تحول در دنیای هوش مصنوعی"
+    if category_for(item) == "فناوری":
+        return "تازه‌ترین تحول فناوری"
+    return "گزارش تازه"
+
+
+def format_post(
+    item: dict[str, Any],
+    summary: str | None = None,
+    *,
+    media_caption: bool = False,
+) -> str:
+    """Build an editorial Persian post from source-provided facts only."""
+    title_limit = 190 if media_caption else 300
+    summary_limit = 270 if media_caption else 620
+    title = html.escape(shorten_text(item.get("title", "خبر تازه"), title_limit))
     source = html.escape(clean_text(item.get("source", "منبع خبری")))
     link = html.escape(canonical_url(item.get("link", "")), quote=True)
-    excerpt = trim_summary(summary if summary is not None else item.get("summary", ""))
-    if excerpt:
-        content = f"📝 {html.escape(excerpt)}\n\n"
-    else:
-        content = ""
-
+    excerpt = shorten_text(summary if summary is not None else item.get("summary", ""), summary_limit)
     date_text = published_label(item.get("published_ts", 0))
-    date_line = f"🕒 زمان انتشار: {html.escape(date_text)}\n" if date_text else ""
     category = html.escape(category_for(item))
+    intro = html.escape(editorial_intro(item))
 
+    body = f"<blockquote>{html.escape(excerpt)}</blockquote>\n\n" if excerpt else ""
+    date_line = f"🕒 {html.escape(date_text)}\n" if date_text else ""
     return (
-        f"🟦 <b>ناب‌خبر</b>  │  <b>{category}</b>\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"🔴 <b>{intro}</b>  |  <b>{category}</b>\n\n"
         f"📰 <b>{title}</b>\n\n"
-        f"{content}"
+        f"{body}"
         f"🗞 منبع: <b>{source}</b>\n"
         f"{date_line}"
-        f'🔗 <a href="{link}">خواندن گزارش کامل</a>\n\n'
+        f'🔗 <a href="{link}">جزئیات و متن کامل خبر</a>\n\n'
         "━━━━━━━━━━━━━━━━━━\n"
-        f'📣 <a href="{CHANNEL_URL}">برای خبرهای بیشتر، ناب‌خبر را دنبال کنید</a>'
+        f'📣 <a href="{CHANNEL_URL}">ناب‌خبر | خبرهای مهم، روشن و به‌روز</a>'
     )
 
+
+def send_post(item: dict[str, Any]) -> bool:
+    """Send RSS media when available; otherwise use a Telegram link preview."""
+    media = item.get("media") or {}
+    if not media:
+        media = discover_article_media(str(item.get("link", ""))) or {}
+    media_type = media.get("type") if isinstance(media, dict) else None
+    media_url = safe_media_url(media.get("url")) if isinstance(media, dict) else ""
+    methods = {
+        "photo": ("sendPhoto", "photo"),
+        "video": ("sendVideo", "video"),
+        "animation": ("sendAnimation", "animation"),
+    }
+    if media_type in methods and media_url:
+        method, field = methods[media_type]
+        caption = format_post(item, media_caption=True)
+        result = telegram_call(
+            method,
+            {
+                "chat_id": CHANNEL_ID,
+                field: media_url,
+                "caption": caption,
+                "parse_mode": "HTML",
+            },
+        )
+        if result is not None:
+            log.info("رسانهٔ همراه خبر ارسال شد: %s", media_type)
+            return True
+        log.warning("ارسال رسانه موفق نبود؛ پست متنی با پیش‌نمایش لینک جایگزین می‌شود.")
+
+    return telegram_call(
+        "sendMessage",
+        {
+            "chat_id": CHANNEL_ID,
+            "text": format_post(item),
+            "parse_mode": "HTML",
+            "disable_web_page_preview": False,
+        },
+    ) is not None
 
 def recent_post_count(state: dict[str, Any], now: float | None = None) -> int:
     now = time.time() if now is None else now
@@ -349,17 +555,8 @@ def post_items(state: dict[str, Any], items: list[dict[str, Any]], count: int) -
             log.warning("سقف ۱۰ پست در ۶۰ دقیقهٔ اخیر پر شده؛ انتشار متوقف شد.")
             break
 
-        message = format_post(item)
-        result = telegram_call(
-            "sendMessage",
-            {
-                "chat_id": CHANNEL_ID,
-                "text": message,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": False,
-            },
-        )
-        if result is None:
+        result = send_post(item)
+        if not result:
             log.error("ارسال ناموفق بود؛ این خبر به‌عنوان ارسال‌شده ثبت نمی‌شود.")
             break
 
@@ -386,6 +583,7 @@ def command_help() -> str:
         "/status — نمایش وضعیت ربات\n"
         "/whoami — نمایش شناسهٔ عددی حساب شما\n\n"
         "⏱ زمان‌بندی خودکار: تقریباً هر ۶ دقیقه یک بررسی\n"
+        "🖼 عکس/ویدیو: در صورت وجود در RSS یا صفحهٔ منبع، همراه پست می‌آید\n"
         "🔟 سقف انتشار: حداکثر ۱۰ خبر در هر ۶۰ دقیقه"
     )
 
