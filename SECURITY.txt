@@ -1,0 +1,5 @@
+IMPORTANT:
+- Do not reuse the Telegram bot token or API keys from the previously uploaded .env file.
+- Revoke the exposed Telegram token in @BotFather and create a fresh one.
+- This project does not need Gemini, OpenRouter, or NewsAPI keys.
+- Store BOT_TOKEN, CHANNEL_ID, and ADMIN_CHAT_ID only as GitHub Actions repository secrets.
