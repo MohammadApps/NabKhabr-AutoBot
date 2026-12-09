@@ -123,6 +123,6 @@ def default_state() -> dict[str, Any]:
 
 
 def load_state() -> dict[str, Any]:
+    # Keep file I/O and JSON parsing in separate blocks. This also makes the
+    # exception indentation unambiguous and logs which operation failed.
     try:
-        data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
