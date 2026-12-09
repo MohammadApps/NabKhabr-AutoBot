@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """NabKhabr: scheduled Telegram news publisher for GitHub Actions.
 
-Each scheduled run checks RSS feeds and Telegram commands, then publishes at
-most one automatic item. Durable state is stored in state.json and committed
-by the workflow after the script exits.
+Each scheduled run long-polls Telegram commands while its bounded job window
+is active, and may publish up to twenty fresh items (200/hour rolling cap).
+Durable state is stored
+in state.json and committed by the workflow after the script exits. GitHub
+Actions still has idle gaps between scheduled workflow runs; this is not a
+permanently-running host.
 """
 from __future__ import annotations
 
@@ -32,15 +35,25 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip() or "@nabkhabr"
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "").strip()
 
-POSTS_PER_HOUR = 10
+# Posting guardrails. The existing workflow runs ten times per hour (every six
+# minutes), so twenty posts per run is the theoretical ceiling of 200/hour.
+POSTS_PER_HOUR = 200
+MAX_POSTS_PER_RUN = 20
 MAX_POSTED_URLS_TO_KEEP = 3000
 MAX_FEED_AGE_HOURS = 72
 MAX_ITEMS_PER_FEED = 35
-HTTP_TIMEOUT = (10, 22)
+HTTP_TIMEOUT = (8, 20)
+RSS_HTTP_TIMEOUT = (3, 6)
 TELEGRAM_API = "https://api.telegram.org"
 CHANNEL_URL = "https://t.me/Nabkhabr"
 POST_DELAY_SECONDS = 1
 MAX_IMAGE_URL_LENGTH = 2048
+
+# The workflow YAML currently has a five-minute job timeout and launches every
+# six minutes. Leave time for checkout/dependency installation and state commit.
+RUN_WINDOW_SECONDS = 235
+COMMAND_POLL_TIMEOUT_SECONDS = 3
+RSS_REFRESH_SECONDS = 45
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (compatible; NabKhabrNewsBot/3.1; +https://t.me/Nabkhabr)"
@@ -137,9 +150,18 @@ def telegram_call(method: str, payload: dict[str, Any] | None = None) -> Any | N
         return None
 
     url = f"{TELEGRAM_API}/bot{BOT_TOKEN}/{method}"
-    for attempt in range(3):
+    attempts = 1 if method == "getUpdates" else 3
+    request_timeout = HTTP_TIMEOUT
+    if method == "getUpdates":
         try:
-            response = requests.post(url, json=payload or {}, timeout=HTTP_TIMEOUT)
+            poll_wait = max(0, min(25, int((payload or {}).get("timeout", 0))))
+        except (TypeError, ValueError):
+            poll_wait = 0
+        request_timeout = (5, max(12, poll_wait + 7))
+
+    for attempt in range(attempts):
+        try:
+            response = requests.post(url, json=payload or {}, timeout=request_timeout)
             try:
                 data = response.json()
             except ValueError:
@@ -154,7 +176,7 @@ def telegram_call(method: str, payload: dict[str, Any] | None = None) -> Any | N
                     wait_s = min(45, max(1, int(retry_after)))
                 except (TypeError, ValueError):
                     wait_s = 5
-                if attempt < 2:
+                if attempt < attempts - 1:
                     log.warning("محدودیت موقت تلگرام؛ %s ثانیه مکث.", wait_s)
                     time.sleep(wait_s)
                     continue
@@ -173,7 +195,7 @@ def telegram_call(method: str, payload: dict[str, Any] | None = None) -> Any | N
             return data.get("result")
 
         except requests.RequestException as exc:
-            if attempt < 2:
+            if attempt < attempts - 1:
                 log.warning("خطای ارتباط با تلگرام (%s)؛ تلاش دوباره.", type(exc).__name__)
                 time.sleep(2 + attempt * 2)
             else:
@@ -202,7 +224,7 @@ def fetch_news(state: dict[str, Any]) -> list[dict[str, Any]]:
 
     for feed_url, source in RSS_FEEDS:
         try:
-            response = requests.get(feed_url, headers=HEADERS, timeout=HTTP_TIMEOUT)
+            response = requests.get(feed_url, headers=HEADERS, timeout=RSS_HTTP_TIMEOUT)
             response.raise_for_status()
             parsed = feedparser.parse(response.content)
             if not parsed.entries:
@@ -360,7 +382,7 @@ def discover_article_media(article_url: str) -> dict[str, str] | None:
         with requests.get(
             safe_url,
             headers=HEADERS,
-            timeout=(4, 7),
+            timeout=(2, 4),
             allow_redirects=True,
             stream=True,
         ) as response:
@@ -552,7 +574,7 @@ def post_items(state: dict[str, Any], items: list[dict[str, Any]], count: int) -
         if sent >= count:
             break
         if recent_post_count(state) >= POSTS_PER_HOUR:
-            log.warning("سقف ۱۰ پست در ۶۰ دقیقهٔ اخیر پر شده؛ انتشار متوقف شد.")
+            log.warning("سقف ۲۰۰ پست در ۶۰ دقیقهٔ اخیر پر شده؛ انتشار متوقف شد.")
             break
 
         result = send_post(item)
@@ -582,9 +604,10 @@ def command_help() -> str:
         "/auto off — خاموش‌کردن انتشار خودکار\n"
         "/status — نمایش وضعیت ربات\n"
         "/whoami — نمایش شناسهٔ عددی حساب شما\n\n"
-        "⏱ زمان‌بندی خودکار: تقریباً هر ۶ دقیقه یک بررسی\n"
+        "⏱ بررسی فرمان‌ها در زمان فعال‌بودن اجرای GitHub تقریباً هر ۳ ثانیه\n"
         "🖼 عکس/ویدیو: در صورت وجود در RSS یا صفحهٔ منبع، همراه پست می‌آید\n"
-        "🔟 سقف انتشار: حداکثر ۱۰ خبر در هر ۶۰ دقیقه"
+        "📊 سقف انتشار: حداکثر ۲۰۰ خبر در هر ۶۰ دقیقه (۲۰ خبر در هر اجرای زمان‌بندی‌شده)\n"
+        "ℹ️ این روش اجرای زمان‌بندی‌شده است و بین اجراهای GitHub وقفه دارد؛ ربات ۲۴ساعتهٔ پیوسته نیست."
     )
 
 
@@ -637,7 +660,8 @@ def handle_update(update: dict[str, Any], state: dict[str, Any]) -> int:
             f"انتشار خودکار: {'روشن ✅' if state.get('auto_mode', True) else 'خاموش ⛔'}\n"
             f"پست در ۶۰ دقیقهٔ اخیر: {count}/{POSTS_PER_HOUR}\n"
             f"خبرهای ثبت‌شده برای جلوگیری از تکرار: {total}\n"
-            "بررسی خودکار: تقریباً هر ۶ دقیقه",
+            "بررسی فرمان‌ها: هنگام اجرای GitHub تقریباً هر ۳ ثانیه\n"
+            "میزبانی: اجرای زمان‌بندی‌شده با وقفه بین اجراها",
             parse_mode="HTML",
         )
     elif command == "/auto":
@@ -655,25 +679,23 @@ def handle_update(update: dict[str, Any], state: dict[str, Any]) -> int:
     elif command == "/news":
         count = 1
         if args and args[0].isdigit():
-            count = max(1, min(10, int(args[0])))
-        send_text(chat_id, f"🔎 حداکثر {count} خبر تازه بررسی و منتشر می‌شود؛ سقف ساعتی همچنان رعایت خواهد شد.")
+            count = max(1, min(MAX_POSTS_PER_RUN, int(args[0])))
+        send_text(chat_id, f"🔎 درخواست حداکثر {count} خبر ثبت شد؛ سقف ۲۰۰ پست در ۶۰ دقیقه و محدودیت هر اجرای GitHub رعایت می‌شود.")
         return count
     return 0
 
 
-def poll_telegram_updates(state: dict[str, Any]) -> int:
-    """Read queued commands. State is saved only when updates were consumed."""
-    # This project uses getUpdates polling, not a webhook.
-    telegram_call("deleteWebhook", {"drop_pending_updates": False})
-
+def poll_telegram_updates(state: dict[str, Any], timeout: int = COMMAND_POLL_TIMEOUT_SECONDS) -> int:
+    """Long-poll Telegram commands during the active GitHub Actions window."""
     try:
         offset = int(state.get("update_offset", 0))
     except (TypeError, ValueError):
         offset = 0
 
+    wait_seconds = max(0, min(25, int(timeout)))
     updates = telegram_call(
         "getUpdates",
-        {"offset": offset, "timeout": 0, "allowed_updates": ["message"]},
+        {"offset": offset, "timeout": wait_seconds, "allowed_updates": ["message"]},
     )
     if updates is None:
         return 0
@@ -688,6 +710,7 @@ def poll_telegram_updates(state: dict[str, Any]) -> int:
         max_update_id = max(max_update_id, update_id)
         try:
             requested = handle_update(update, state)
+            # Keep the largest outstanding manual request in this poll batch.
             manual_count = max(manual_count, requested)
         except Exception as exc:
             log.exception("پردازش یک فرمان ناموفق بود (%s).", type(exc).__name__)
@@ -738,27 +761,93 @@ def main() -> int:
     if not validate_channel(int(me["id"])):
         return 4
 
-    manual_count = poll_telegram_updates(state)
+    # getUpdates cannot run while a webhook is configured. Remove it once at
+    # startup, preserve queued messages, then long-poll until this job's window
+    # ends. The next scheduled Actions run will start a new polling window.
+    if telegram_call("deleteWebhook", {"drop_pending_updates": False}) is None:
+        log.error("حذف webhook قبلی برای فعال‌شدن دریافت فرمان‌ها ناموفق بود.")
+        return 5
 
-    if manual_count:
-        items = fetch_news(state)
-        sent = post_items(state, items, manual_count)
-        log.info("درخواست دستی: %d از %d خبر منتشر شد.", sent, manual_count)
-    elif state.get("auto_mode", True):
-        if recent_post_count(state) >= POSTS_PER_HOUR:
-            log.info("سقف ۱۰ پست در ساعت اخیر تکمیل است؛ این نوبت رد شد.")
-        else:
-            items = fetch_news(state)
-            if items:
-                sent = post_items(state, items, 1)
-                log.info("انتشار خودکار: %d خبر.", sent)
+    started = time.monotonic()
+    deadline = started + max(60, RUN_WINDOW_SECONDS)
+    log.info(
+        "پنجرهٔ دریافت فرمان‌ها آغاز شد؛ حدود %d ثانیه تا پایان اجرای زمان‌بندی‌شده.",
+        int(deadline - started),
+    )
+
+    queue: list[dict[str, Any]] = []
+    queued_urls: set[str] = set()
+    manual_remaining = 0
+    sent_this_run = 0
+    last_fetch = 0.0
+    next_post_at = started
+
+    while time.monotonic() < deadline:
+        remaining_seconds = max(0, int(deadline - time.monotonic()))
+        poll_wait = min(COMMAND_POLL_TIMEOUT_SECONDS, remaining_seconds)
+        manual_request = poll_telegram_updates(state, timeout=poll_wait)
+        if manual_request:
+            manual_remaining = min(MAX_POSTS_PER_RUN, manual_remaining + manual_request)
+            # Manual requests should trigger a fresh feed check immediately.
+            last_fetch = 0.0
+
+        now_mono = time.monotonic()
+        should_check_feeds = bool(state.get("auto_mode", True)) or manual_remaining > 0
+        if (
+            should_check_feeds
+            and sent_this_run < MAX_POSTS_PER_RUN
+            and recent_post_count(state) < POSTS_PER_HOUR
+            and (last_fetch == 0.0 or now_mono - last_fetch >= RSS_REFRESH_SECONDS)
+        ):
+            fetched = fetch_news(state)
+            for item in fetched:
+                link = str(item.get("link", ""))
+                if link and link not in queued_urls and not already_posted(state, link):
+                    queue.append(item)
+                    queued_urls.add(link)
+            last_fetch = time.monotonic()
+            if not queue and manual_remaining > 0:
+                send_text(ADMIN_CHAT_ID or "", "خبر تازه و منتشرنشده‌ای در منابع فعلی پیدا نشد؛ بعداً دوباره امتحان کن.")
+                manual_remaining = 0
+            elif not queue:
+                log.info("در این نوبت خبر تازه‌ای پیدا نشد؛ انتشار ساختگی انجام نمی‌شود.")
+
+        auto_enabled = bool(state.get("auto_mode", True))
+        may_post = auto_enabled or manual_remaining > 0
+        hourly_remaining = max(0, POSTS_PER_HOUR - recent_post_count(state))
+        run_remaining = max(0, MAX_POSTS_PER_RUN - sent_this_run)
+        can_post = may_post and bool(queue) and hourly_remaining > 0 and run_remaining > 0
+
+        if can_post and time.monotonic() >= next_post_at:
+            item = queue.pop(0)
+            queued_urls.discard(str(item.get("link", "")))
+            sent = post_items(state, [item], 1)
+            if sent:
+                sent_this_run += sent
+                if manual_remaining > 0:
+                    manual_remaining -= 1
+                next_post_at = time.monotonic() + POST_DELAY_SECONDS
             else:
-                log.info("خبر تازه‌ای پیدا نشد؛ پستی ارسال نشد.")
-    else:
-        log.info("انتشار خودکار خاموش است.")
+                # Do not spin or mark failed items as published. Keep the job
+                # alive for commands and retry with a later feed refresh.
+                next_post_at = time.monotonic() + 8
+                log.warning("ارسال این خبر موفق نبود؛ در ادامهٔ اجرا دوباره بررسی می‌شود.")
 
-    # Changes are saved by poll_telegram_updates() or post_items().
-    # No write is made on empty runs, avoiding unnecessary repository commits.
+        if sent_this_run >= MAX_POSTS_PER_RUN:
+            log.info("سقف این اجرای زمان‌بندی‌شده (%d خبر) تکمیل شد.", MAX_POSTS_PER_RUN)
+            # Continue polling commands until the job window closes, but do not
+            # publish more news during this same workflow run.
+            continue
+
+        if time.monotonic() >= deadline:
+            break
+
+    log.info(
+        "پایان پنجرهٔ اجرا؛ %d خبر در این اجرا منتشر شد. سقف ساعتی: %d.",
+        sent_this_run,
+        POSTS_PER_HOUR,
+    )
+    # Workflow commits state.json after this process exits successfully.
     return 0
 
 
