@@ -17,13 +17,12 @@ import json
 import logging
 import os
 import re
-import sys
 import time
-from datetime import datetime
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
-from zoneinfo import ZoneInfo
+from urllib.parse import parse_qsl, quote_plus, urlencode, urljoin, urlsplit, urlunsplit
 
 import feedparser
 import requests
@@ -35,39 +34,72 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip() or "@nabkhabr"
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "").strip()
 
-# Posting guardrails. The existing workflow runs ten times per hour (every six
-# minutes), so twenty posts per run is the theoretical ceiling of 200/hour.
+# Publishing controls. GitHub Actions is scheduled every five minutes. The
+# rolling cap remains a ceiling; it is never a target that forces low-quality posts.
 POSTS_PER_HOUR = 200
 MAX_POSTS_PER_RUN = 20
-MAX_POSTED_URLS_TO_KEEP = 3000
+MAX_POSTS_PER_SOURCE_PER_HOUR = 10
+MAX_MEDIA_POST_RATIO = 0.40
+MAX_POSTED_URLS_TO_KEEP = 5000
 MAX_FEED_AGE_HOURS = 72
-MAX_ITEMS_PER_FEED = 35
-HTTP_TIMEOUT = (8, 20)
-RSS_HTTP_TIMEOUT = (3, 6)
+MAX_ITEMS_PER_FEED = 30
+MAX_FEED_WORKERS = 10
+HTTP_TIMEOUT = (4, 8)
+RSS_HTTP_TIMEOUT = (3, 5)
 TELEGRAM_API = "https://api.telegram.org"
 CHANNEL_URL = "https://t.me/Nabkhabr"
 POST_DELAY_SECONDS = 1
 MAX_IMAGE_URL_LENGTH = 2048
 
-# The workflow YAML currently has a five-minute job timeout and launches every
-# six minutes. Leave time for checkout/dependency installation and state commit.
-RUN_WINDOW_SECONDS = 235
-COMMAND_POLL_TIMEOUT_SECONDS = 3
-RSS_REFRESH_SECONDS = 45
+# The process exits before the five-minute Actions job timeout so state.json can
+# be committed. This is scheduled execution, not a permanently running server.
+RUN_WINDOW_SECONDS = 180
+COMMAND_POLL_TIMEOUT_SECONDS = 4
+RSS_REFRESH_SECONDS = 55
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; NabKhabrNewsBot/3.1; +https://t.me/Nabkhabr)"
+    "User-Agent": "Mozilla/5.0 (compatible; NabKhabrNewsBot/4.0; +https://t.me/Nabkhabr)"
 }
 
-# These Persian feeds were reachable in the previous diagnostic run.
-# Zoomit was removed because its old RSS endpoint returned HTTP 404.
-RSS_FEEDS: tuple[tuple[str, str], ...] = (
+# Direct Persian RSS sources, plus topic-specific Google News feeds. Google News
+# entries are attributed to their original publisher when the RSS item exposes it.
+DIRECT_RSS_FEEDS: tuple[tuple[str, str], ...] = (
     ("https://www.digiato.com/feed", "دیجیاتو"),
     ("https://www.isna.ir/rss", "ایسنا"),
-    (
-        "https://news.google.com/rss/search?q=%D9%81%D9%86%D8%A7%D9%88%D8%B1%DB%8C+OR+%D9%87%D9%88%D8%B4+%D9%85%D8%B5%D9%86%D9%88%D8%B9%DB%8C+OR+%D8%A7%DB%8C%D9%86%D8%AA%D8%B1%D9%86%D8%AA+OR+%D8%A7%D9%82%D8%AA%D8%B5%D8%A7%D8%AF+OR+%D8%A7%DB%8C%D8%B1%D8%A7%D9%86+OR+%D8%B1%D9%88%D8%A7%D9%86%D8%B4%D9%86%D8%A7%D8%B3%DB%8C+OR+%D9%BE%DA%98%D9%88%D9%87%D8%B4+%D8%B9%D9%84%D9%85%DB%8C+OR+%DA%A9%D8%B4%D9%81+%D8%B9%D9%84%D9%85%DB%8C&hl=fa&gl=IR&ceid=IR:fa",
-        "گوگل‌نیوز",
-    ),
+    ("https://www.yjc.ir/fa/rss/allnews", "باشگاه خبرنگاران جوان"),
+    ("https://www.tabnak.ir/fa/rss/allnews", "تابناک"),
+    ("https://www.mehrnews.com/rss", "خبرگزاری مهر"),
+    ("https://www.khabaronline.ir/rss", "خبرآنلاین"),
+    ("https://www.tasnimnews.com/fa/rss/feed/0/8/0/%D9%85%D9%87%D9%85%D8%AA%D8%B1%DB%8C%D9%86-%D8%A7%D8%AE%D8%A8%D8%A7%D8%B1-%D8%AA%D8%A7%D8%B3%D9%86%DB%8C%D9%85", "تسنیم"),
+    ("https://www.asriran.com/fa/rss/allnews", "عصر ایران"),
+    ("https://feeds.bbci.co.uk/persian/rss.xml", "بی‌بی‌سی فارسی"),
+)
+
+GOOGLE_NEWS_TOPICS: tuple[tuple[str, str], ...] = (
+    ("ایران OR سیاست OR جامعه", "اخبار ایران"),
+    ("جهان OR بین الملل OR آمریکا OR اروپا OR آسیا", "اخبار جهان"),
+    ("اقتصاد OR بازار OR تجارت OR کسب و کار", "اقتصاد و کسب‌وکار"),
+    ("فناوری OR تکنولوژی OR گوشی OR اینترنت OR نرم افزار", "فناوری"),
+    ("هوش مصنوعی OR رباتیک OR یادگیری ماشین", "هوش مصنوعی"),
+    ("علم OR پژوهش OR فضا OR نجوم OR کشف علمی", "علم و پژوهش"),
+    ("سلامت OR پزشکی OR بهداشت OR درمان", "سلامت"),
+    ("روانشناسی OR روان شناسی OR مغز OR رفتار انسان", "روان‌شناسی"),
+    ("ورزش OR فوتبال OR والیبال OR بسکتبال", "ورزش"),
+    ("فرهنگ OR سینما OR موسیقی OR کتاب", "فرهنگ و هنر"),
+    ("آموزش OR دانشگاه OR دانشجو OR مدرسه", "آموزش"),
+    ("محیط زیست OR انرژی OR آب و هوا OR اقلیم", "محیط زیست و انرژی"),
+    ("خودرو OR خودروسازی OR خودرو برقی OR حمل و نقل", "خودرو و حمل‌ونقل"),
+    ("استارتاپ OR کارآفرینی OR نوآوری OR کسب و کار نوپا", "استارتاپ و نوآوری"),
+    ("گردشگری OR سفر OR میراث فرهنگی OR سبک زندگی", "گردشگری و سبک زندگی"),
+)
+
+def build_google_news_url(query: str) -> str:
+    params = urlencode({"q": query, "hl": "fa", "gl": "IR", "ceid": "IR:fa"}, quote_via=quote_plus)
+    return f"https://news.google.com/rss/search?{params}"
+
+RSS_FEEDS: tuple[tuple[str, str], ...] = DIRECT_RSS_FEEDS + tuple(
+    (build_google_news_url(query), f"گوگل‌نیوز | {label}")
+    for query, label in GOOGLE_NEWS_TOPICS
 )
 
 logging.basicConfig(
@@ -83,7 +115,10 @@ def default_state() -> dict[str, Any]:
         "auto_mode": True,
         "update_offset": 0,
         "posted_urls": [],
+        "posted_title_keys": [],
         "posted_timestamps": [],
+        "posted_source_events": [],
+        "posted_media_timestamps": [],
     }
 
 
@@ -99,8 +134,14 @@ def load_state() -> dict[str, Any]:
         state.update(data)
     if not isinstance(state.get("posted_urls"), list):
         state["posted_urls"] = []
+    if not isinstance(state.get("posted_title_keys"), list):
+        state["posted_title_keys"] = []
     if not isinstance(state.get("posted_timestamps"), list):
         state["posted_timestamps"] = []
+    if not isinstance(state.get("posted_source_events"), list):
+        state["posted_source_events"] = []
+    if not isinstance(state.get("posted_media_timestamps"), list):
+        state["posted_media_timestamps"] = []
     state["auto_mode"] = bool(state.get("auto_mode", True))
     try:
         state["update_offset"] = max(0, int(state.get("update_offset", 0)))
@@ -144,20 +185,21 @@ def canonical_url(value: str) -> str:
 
 
 def telegram_call(method: str, payload: dict[str, Any] | None = None) -> Any | None:
-    """Call Telegram without ever logging its token-bearing URL."""
+    """Call Telegram with bounded timeouts; never log token-bearing URLs."""
     if not BOT_TOKEN:
         log.error("BOT_TOKEN در Secrets تنظیم نشده است.")
         return None
 
     url = f"{TELEGRAM_API}/bot{BOT_TOKEN}/{method}"
-    attempts = 1 if method == "getUpdates" else 3
+    is_read = method in {"getMe", "getChat", "getChatMember", "getWebhookInfo"}
+    attempts = 2 if is_read else 1
     request_timeout = HTTP_TIMEOUT
     if method == "getUpdates":
         try:
-            poll_wait = max(0, min(25, int((payload or {}).get("timeout", 0))))
+            poll_wait = max(0, min(10, int((payload or {}).get("timeout", 0))))
         except (TypeError, ValueError):
             poll_wait = 0
-        request_timeout = (5, max(12, poll_wait + 7))
+        request_timeout = (3, poll_wait + 5)
 
     for attempt in range(attempts):
         try:
@@ -172,15 +214,7 @@ def telegram_call(method: str, payload: dict[str, Any] | None = None) -> Any | N
             error_code = data.get("error_code", response.status_code)
             if response.status_code == 429 or error_code == 429:
                 retry_after = (data.get("parameters") or {}).get("retry_after", 5)
-                try:
-                    wait_s = min(45, max(1, int(retry_after)))
-                except (TypeError, ValueError):
-                    wait_s = 5
-                if attempt < attempts - 1:
-                    log.warning("محدودیت موقت تلگرام؛ %s ثانیه مکث.", wait_s)
-                    time.sleep(wait_s)
-                    continue
-                log.error("تلگرام پس از چند تلاش همچنان محدودیت نرخ اعمال کرد.")
+                log.warning("تلگرام محدودیت موقت اعمال کرد؛ retry_after=%s.", retry_after)
                 return None
 
             if response.status_code != 200 or not data.get("ok"):
@@ -193,11 +227,10 @@ def telegram_call(method: str, payload: dict[str, Any] | None = None) -> Any | N
                     log.error("Telegram %s failed (HTTP %s).", method, response.status_code)
                 return None
             return data.get("result")
-
         except requests.RequestException as exc:
             if attempt < attempts - 1:
-                log.warning("خطای ارتباط با تلگرام (%s)؛ تلاش دوباره.", type(exc).__name__)
-                time.sleep(2 + attempt * 2)
+                log.warning("ارتباط با تلگرام ناموفق بود (%s)؛ یک بار دیگر تلاش می‌شود.", type(exc).__name__)
+                time.sleep(1)
             else:
                 log.error("ارتباط با تلگرام برقرار نشد (%s).", type(exc).__name__)
     return None
@@ -215,76 +248,153 @@ def already_posted(state: dict[str, Any], url: str) -> bool:
     return url in set(state.get("posted_urls", []))
 
 
+def normalize_title(value: Any) -> str:
+    text = clean_text(value).casefold()
+    text = text.replace("ي", "ی").replace("ك", "ک").replace("ۀ", "ه")
+    text = re.sub(r"[\u200c\u200f\u200e]", "", text)
+    return re.sub(r"[^\w]+", "", text, flags=re.UNICODE)
+
+
+def publisher_from_entry(entry: Any, fallback: str) -> str:
+    source = entry.get("source") or {}
+    if isinstance(source, dict):
+        name = clean_text(source.get("title") or source.get("name"))
+        if name:
+            return name[:90]
+    return fallback
+
+
+def fetch_one_feed(feed_index: int, feed_url: str, fallback_source: str) -> tuple[int, str, list[dict[str, Any]]]:
+    """Fetch one RSS feed; failures are isolated and never stop other sources."""
+    found: list[dict[str, Any]] = []
+    try:
+        response = requests.get(feed_url, headers=HEADERS, timeout=RSS_HTTP_TIMEOUT)
+        response.raise_for_status()
+        parsed = feedparser.parse(response.content)
+        entries = getattr(parsed, "entries", []) or []
+        for entry in entries[:MAX_ITEMS_PER_FEED]:
+            title = clean_text(entry.get("title", ""))
+            link = canonical_url(entry.get("link", ""))
+            if not title or not link:
+                continue
+            raw_summary = entry.get("summary", "") or entry.get("description", "")
+            if not raw_summary and entry.get("content"):
+                raw_summary = " ".join(
+                    str(part.get("value", ""))
+                    for part in entry.get("content", [])
+                    if isinstance(part, dict)
+                )
+            date_struct = entry.get("published_parsed") or entry.get("updated_parsed")
+            published_ts = 0
+            if date_struct:
+                try:
+                    published_ts = calendar.timegm(date_struct)
+                except (OverflowError, TypeError, ValueError):
+                    published_ts = 0
+            if published_ts and (time.time() - published_ts) > MAX_FEED_AGE_HOURS * 3600:
+                continue
+            found.append({
+                "title": title[:350],
+                "link": link,
+                "summary": clean_text(raw_summary)[:2200],
+                "source": publisher_from_entry(entry, fallback_source),
+                "published_ts": published_ts,
+                "media": extract_media(entry, link),
+                "feed_index": feed_index,
+            })
+        log.info("RSS %s: %d خبر خوانده شد.", fallback_source, len(found))
+    except requests.HTTPError as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", "unknown")
+        log.warning("RSS %s پاسخ HTTP ناموفق داد (status=%s).", fallback_source, status)
+    except requests.RequestException as exc:
+        log.warning("RSS %s در دسترس نبود (%s).", fallback_source, type(exc).__name__)
+    except Exception as exc:
+        log.warning("RSS %s قابل‌پردازش نبود (%s).", fallback_source, type(exc).__name__)
+    return feed_index, fallback_source, found
+
+
+def recent_source_counts(state: dict[str, Any], now: float | None = None) -> Counter[str]:
+    now = time.time() if now is None else now
+    valid: list[dict[str, Any]] = []
+    counts: Counter[str] = Counter()
+    for event in state.get("posted_source_events", []):
+        if not isinstance(event, dict):
+            continue
+        try:
+            stamp = float(event.get("timestamp", 0))
+        except (TypeError, ValueError):
+            continue
+        source = clean_text(event.get("source", ""))
+        if source and 0 <= now - stamp < 3600:
+            valid.append({"timestamp": stamp, "source": source})
+            counts[source.casefold()] += 1
+    state["posted_source_events"] = valid
+    return counts
+
+
 def fetch_news(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Fetch many outlets concurrently, deduplicate, then round-robin publishers."""
     posted = set(state.get("posted_urls", []))
-    items: list[dict[str, Any]] = []
+    posted_title_keys = set(state.get("posted_title_keys", []))
+    source_counts = recent_source_counts(state)
+    results: list[tuple[int, str, list[dict[str, Any]]]] = []
+    with ThreadPoolExecutor(max_workers=MAX_FEED_WORKERS) as pool:
+        futures = [
+            pool.submit(fetch_one_feed, index, feed_url, source)
+            for index, (feed_url, source) in enumerate(RSS_FEEDS)
+        ]
+        for future in as_completed(futures):
+            try:
+                results.append(future.result())
+            except Exception as exc:
+                log.warning("دریافت یک منبع خبری ناموفق بود (%s).", type(exc).__name__)
+
+    # Preserve a stable feed order before grouping, independent of thread timing.
+    results.sort(key=lambda result: result[0])
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     seen_urls: set[str] = set()
     seen_titles: set[str] = set()
-    now = time.time()
-
-    for feed_url, source in RSS_FEEDS:
-        try:
-            response = requests.get(feed_url, headers=HEADERS, timeout=RSS_HTTP_TIMEOUT)
-            response.raise_for_status()
-            parsed = feedparser.parse(response.content)
-            if not parsed.entries:
-                log.warning("RSS %s: خبر قابل‌خواندن پیدا نشد.", source)
+    for _, fallback, feed_items in results:
+        for item in feed_items:
+            link = item["link"]
+            title_key = normalize_title(item["title"])
+            if (
+                link in posted
+                or link in seen_urls
+                or not title_key
+                or title_key in seen_titles
+                or title_key in posted_title_keys
+            ):
                 continue
+            seen_urls.add(link)
+            seen_titles.add(title_key)
+            source = clean_text(item.get("source") or fallback) or fallback
+            item["source"] = source
+            grouped[source].append(item)
 
-            accepted = 0
-            for entry in parsed.entries[:MAX_ITEMS_PER_FEED]:
-                title = clean_text(entry.get("title", ""))
-                link = canonical_url(entry.get("link", ""))
-                raw_summary = entry.get("summary", "") or entry.get("description", "")
-                if not raw_summary and entry.get("content"):
-                    raw_summary = " ".join(
-                        str(part.get("value", ""))
-                        for part in entry.get("content", [])
-                        if isinstance(part, dict)
-                    )
-                summary = clean_text(raw_summary)
-                media = extract_media(entry)
-                if not title or not link or link in posted or link in seen_urls:
-                    continue
+    for items in grouped.values():
+        items.sort(key=lambda item: item.get("published_ts", 0), reverse=True)
 
-                date_struct = entry.get("published_parsed") or entry.get("updated_parsed")
-                published_ts = 0
-                if date_struct:
-                    try:
-                        published_ts = calendar.timegm(date_struct)
-                    except (OverflowError, TypeError, ValueError):
-                        published_ts = 0
-                if published_ts and (now - published_ts) > MAX_FEED_AGE_HOURS * 3600:
-                    continue
+    # Start with publishers used least in the previous hour, then take one item
+    # per publisher per round. This prevents ISNA or a single aggregator topic
+    # from monopolizing the channel when it has a large backlog.
+    publishers = sorted(
+        grouped,
+        key=lambda source: (source_counts[source.casefold()], source.casefold()),
+    )
+    balanced: list[dict[str, Any]] = []
+    while True:
+        added = False
+        for publisher in publishers:
+            if grouped[publisher]:
+                balanced.append(grouped[publisher].pop(0))
+                added = True
+        if not added:
+            break
 
-                title_key = re.sub(r"[^\w]+", "", title.casefold())
-                if title_key in seen_titles:
-                    continue
-
-                seen_urls.add(link)
-                seen_titles.add(title_key)
-                items.append(
-                    {
-                        "title": title[:350],
-                        "link": link,
-                        "summary": summary[:2200],
-                        "source": source,
-                        "published_ts": published_ts,
-                        "media": media,
-                    }
-                )
-                accepted += 1
-            log.info("RSS %s: %d خبر تازه پیدا شد.", source, accepted)
-
-        except requests.RequestException as exc:
-            log.warning("RSS %s در دسترس نبود (%s).", source, type(exc).__name__)
-        except Exception as exc:  # Keep one broken feed from stopping the other feeds.
-            log.warning("RSS %s قابل‌پردازش نبود (%s).", source, type(exc).__name__)
-
-    # Prefer newest articles. Entries without dates remain available at the end.
-    items.sort(key=lambda item: item["published_ts"], reverse=True)
-    log.info("در مجموع %d خبر تازه و غیرتکراری پیدا شد.", len(items))
-    return items
+    distribution = Counter(item["source"] for item in balanced)
+    log.info("در مجموع %d خبر تازه از %d ناشر پیدا شد: %s", len(balanced), len(distribution), ", ".join(f"{k}={v}" for k, v in distribution.most_common(12)))
+    return balanced
 
 
 def category_for(item: dict[str, Any]) -> str:
@@ -295,7 +405,12 @@ def category_for(item: dict[str, Any]) -> str:
         ("روان‌شناسی", ("روانشناسی", "روان‌شناسی", "رضایت از زندگی", "معاشرت", "رفتار انسان", "سلامت روان", "ذهن انسان", "باهوش", "تنهایی")),
         ("علم و پژوهش", ("دانشمند", "پژوهش", "تحقیق", "مطالعه", "محقق", "آزمایشگاه", "کشف علمی", "فضا", "ناسا", "علمی")),
         ("فناوری", ("فناوری", "تکنولوژی", "گوشی", "موبایل", "نرم‌افزار", "سخت‌افزار", "اینترنت", "اپلیکیشن", "چیپ", "پردازنده")),
-        ("اقتصاد", ("اقتصاد", "تورم", "بازار", "بورس", "قیمت", "دلار", "بانک", "سرمایه‌گذاری")),
+        ("اقتصاد", ("اقتصاد", "تورم", "بازار", "بورس", "قیمت", "دلار", "بانک", "سرمایه‌گذاری", "کسب‌وکار", "تجارت")),
+        ("سلامت", ("سلامت", "پزشکی", "بیماری", "درمان", "دارو", "بهداشت")),
+        ("ورزش", ("ورزش", "فوتبال", "والیبال", "بسکتبال", "المپیک")),
+        ("فرهنگ و هنر", ("سینما", "فیلم", "موسیقی", "کتاب", "هنر", "فرهنگ")),
+        ("محیط زیست", ("محیط زیست", "اقلیم", "آب و هوا", "انرژی", "آلودگی")),
+        ("آموزش", ("دانشگاه", "دانشجو", "مدرسه", "آموزش", "کنکور")),
         ("جهان", ("جهان", "آمریکا", "اروپا", "چین", "روسیه", "انتخابات", "بین‌الملل")),
     ]
     for category, keywords in categories:
@@ -327,12 +442,13 @@ def safe_media_url(value: Any) -> str:
         return ""
 
 
-def extract_media(entry: Any) -> dict[str, str] | None:
+def extract_media(entry: Any, base_url: str = "") -> dict[str, str] | None:
     """Use media explicitly exposed by RSS; do not crawl arbitrary web pages."""
     candidates: list[tuple[str, str]] = []
 
     def add(url: Any, mime: Any = "") -> None:
-        clean_url = safe_media_url(url)
+        raw_url = urljoin(base_url, str(url).strip()) if base_url and url else url
+        clean_url = safe_media_url(raw_url)
         if clean_url:
             candidates.append((clean_url, str(mime or "").lower().split(";")[0].strip()))
 
@@ -371,86 +487,6 @@ def extract_media(entry: Any) -> dict[str, str] | None:
         if mime in {"image/jpeg", "image/png", "image/webp"} or suffix in {"jpg", "jpeg", "png", "webp"}:
             return {"type": "photo", "url": url}
     return None
-
-
-def discover_article_media(article_url: str) -> dict[str, str] | None:
-    """Try the article's own Open Graph image/video metadata as a fallback."""
-    safe_url = safe_media_url(article_url)
-    if not safe_url:
-        return None
-    try:
-        with requests.get(
-            safe_url,
-            headers=HEADERS,
-            timeout=(2, 4),
-            allow_redirects=True,
-            stream=True,
-        ) as response:
-            response.raise_for_status()
-            content_type = str(response.headers.get("Content-Type", "")).lower()
-            if "html" not in content_type:
-                return None
-            chunks = bytearray()
-            for chunk in response.iter_content(chunk_size=64 * 1024):
-                if not chunk:
-                    continue
-                chunks.extend(chunk)
-                if len(chunks) >= 512 * 1024:
-                    break
-            markup = bytes(chunks).decode(response.encoding or "utf-8", errors="replace")
-            tags = re.findall(r"(?is)<meta\b[^>]*>", markup)
-            metadata: dict[str, str] = {}
-            for tag in tags:
-                attrs = {
-                    key.lower(): html.unescape(value)
-                    for key, _, value in re.findall(r"([\w:-]+)\s*=\s*([\"'])(.*?)\2", tag)
-                }
-                key = (attrs.get("property") or attrs.get("name") or "").lower()
-                content = attrs.get("content", "").strip()
-                if key and content and key not in metadata:
-                    metadata[key] = content
-            video_url = metadata.get("og:video:secure_url") or metadata.get("og:video")
-            if video_url:
-                absolute = safe_media_url(urljoin(response.url, video_url))
-                path = urlsplit(absolute).path.lower() if absolute else ""
-                if absolute and path.endswith(".mp4"):
-                    return {"type": "video", "url": absolute}
-            image_url = (
-                metadata.get("og:image:secure_url")
-                or metadata.get("og:image")
-                or metadata.get("twitter:image")
-            )
-            if image_url:
-                absolute = safe_media_url(urljoin(response.url, image_url))
-                if absolute:
-                    return {"type": "photo", "url": absolute}
-    except (requests.RequestException, UnicodeError, ValueError) as exc:
-        log.info("تصویر شاخص خبر از صفحهٔ منبع دریافت نشد (%s).", type(exc).__name__)
-    return None
-
-def trim_summary(value: str, limit: int = 560) -> str:
-    text = clean_text(value)
-    if len(text) <= limit:
-        return text
-    clipped = text[:limit]
-    # Prefer ending at a sentence boundary when one is reasonably close.
-    boundaries = [clipped.rfind(mark) for mark in (". ", "؟ ", "! ", "؛ ", "… ")]
-    boundary = max(boundaries)
-    if boundary >= int(limit * 0.55):
-        clipped = clipped[: boundary + 1]
-    else:
-        clipped = clipped.rsplit(" ", 1)[0]
-    return clipped.rstrip(" ،؛:.-") + "…"
-
-
-def published_label(timestamp: int | float) -> str:
-    try:
-        if not timestamp:
-            return ""
-        dt = datetime.fromtimestamp(float(timestamp), tz=ZoneInfo("Asia/Tehran"))
-        return dt.strftime("%Y/%m/%d  •  %H:%M")
-    except (OSError, OverflowError, TypeError, ValueError):
-        return ""
 
 
 def shorten_text(value: str, limit: int) -> str:
@@ -493,29 +529,24 @@ def format_post(
     source = html.escape(clean_text(item.get("source", "منبع خبری")))
     link = html.escape(canonical_url(item.get("link", "")), quote=True)
     excerpt = shorten_text(summary if summary is not None else item.get("summary", ""), summary_limit)
-    date_text = published_label(item.get("published_ts", 0))
     category = html.escape(category_for(item))
     intro = html.escape(editorial_intro(item))
 
     body = f"<blockquote>{html.escape(excerpt)}</blockquote>\n\n" if excerpt else ""
-    date_line = f"🕒 {html.escape(date_text)}\n" if date_text else ""
     return (
         f"🔴 <b>{intro}</b>  |  <b>{category}</b>\n\n"
         f"📰 <b>{title}</b>\n\n"
         f"{body}"
         f"🗞 منبع: <b>{source}</b>\n"
-        f"{date_line}"
         f'🔗 <a href="{link}">جزئیات و متن کامل خبر</a>\n\n'
         "━━━━━━━━━━━━━━━━━━\n"
         f'📣 <a href="{CHANNEL_URL}">ناب‌خبر | خبرهای مهم، روشن و به‌روز</a>'
     )
 
 
-def send_post(item: dict[str, Any]) -> bool:
-    """Send RSS media when available; otherwise use a Telegram link preview."""
-    media = item.get("media") or {}
-    if not media:
-        media = discover_article_media(str(item.get("link", ""))) or {}
+def send_post(item: dict[str, Any], *, allow_media: bool = True) -> str | None:
+    """Return media type or ``text``; never scrape each article for an image."""
+    media = (item.get("media") or {}) if allow_media else {}
     media_type = media.get("type") if isinstance(media, dict) else None
     media_url = safe_media_url(media.get("url")) if isinstance(media, dict) else ""
     methods = {
@@ -536,19 +567,23 @@ def send_post(item: dict[str, Any]) -> bool:
             },
         )
         if result is not None:
-            log.info("رسانهٔ همراه خبر ارسال شد: %s", media_type)
-            return True
-        log.warning("ارسال رسانه موفق نبود؛ پست متنی با پیش‌نمایش لینک جایگزین می‌شود.")
+            log.info("رسانهٔ موجود در RSS همراه خبر ارسال شد: %s", media_type)
+            return str(media_type)
+        log.warning("ارسال رسانه موفق نبود؛ نسخهٔ متنی خبر ارسال می‌شود.")
 
-    return telegram_call(
+    # Do not scrape each article's Open Graph image: that made nearly every
+    # article appear as a photo. A post is text-only unless RSS explicitly has media.
+    text_result = telegram_call(
         "sendMessage",
         {
             "chat_id": CHANNEL_ID,
             "text": format_post(item),
             "parse_mode": "HTML",
-            "disable_web_page_preview": False,
+            "disable_web_page_preview": True,
         },
-    ) is not None
+    )
+    return "text" if text_result is not None else None
+
 
 def recent_post_count(state: dict[str, Any], now: float | None = None) -> int:
     now = time.time() if now is None else now
@@ -564,12 +599,27 @@ def recent_post_count(state: dict[str, Any], now: float | None = None) -> int:
     return len(valid)
 
 
+def recent_media_count(state: dict[str, Any], now: float | None = None) -> int:
+    now = time.time() if now is None else now
+    valid: list[float] = []
+    for value in state.get("posted_media_timestamps", []):
+        try:
+            stamp = float(value)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= now - stamp < 3600:
+            valid.append(stamp)
+    state["posted_media_timestamps"] = valid
+    return len(valid)
+
+
 def post_items(state: dict[str, Any], items: list[dict[str, Any]], count: int) -> int:
     if not CHANNEL_ID:
         log.error("CHANNEL_ID تنظیم نشده است.")
         return 0
 
     sent = 0
+    source_counts = recent_source_counts(state)
     for item in items:
         if sent >= count:
             break
@@ -577,17 +627,39 @@ def post_items(state: dict[str, Any], items: list[dict[str, Any]], count: int) -
             log.warning("سقف ۲۰۰ پست در ۶۰ دقیقهٔ اخیر پر شده؛ انتشار متوقف شد.")
             break
 
-        result = send_post(item)
-        if not result:
+        source = clean_text(item.get("source", "منبع نامشخص")) or "منبع نامشخص"
+        if source_counts[source.casefold()] >= MAX_POSTS_PER_SOURCE_PER_HOUR:
+            log.info("سهمیهٔ ساعتی ناشر %s پر شده؛ خبر بعدی بررسی می‌شود.", source)
+            continue
+
+        recent_total = recent_post_count(state)
+        media_count = recent_media_count(state)
+        # Evaluate the share after a possible media post, not before it.
+        # During the first few posts, allow one media item to avoid a text-only start.
+        if recent_total < 3:
+            allow_media = media_count == 0
+        else:
+            allow_media = ((media_count + 1) / (recent_total + 1)) <= MAX_MEDIA_POST_RATIO
+        delivery = send_post(item, allow_media=allow_media)
+        if not delivery:
             log.error("ارسال ناموفق بود؛ این خبر به‌عنوان ارسال‌شده ثبت نمی‌شود.")
             break
 
+        stamp = time.time()
+        if delivery in {"photo", "video", "animation"}:
+            state.setdefault("posted_media_timestamps", []).append(stamp)
         state.setdefault("posted_urls", []).append(item["link"])
         state["posted_urls"] = state["posted_urls"][-MAX_POSTED_URLS_TO_KEEP:]
-        state.setdefault("posted_timestamps", []).append(time.time())
+        title_key = normalize_title(item.get("title", ""))
+        if title_key:
+            state.setdefault("posted_title_keys", []).append(title_key)
+            state["posted_title_keys"] = state["posted_title_keys"][-MAX_POSTED_URLS_TO_KEEP:]
+        state.setdefault("posted_timestamps", []).append(stamp)
+        state.setdefault("posted_source_events", []).append({"timestamp": stamp, "source": source})
+        source_counts[source.casefold()] += 1
         sent += 1
         save_state(state)
-        log.info("خبر منتشر شد: %s", clean_text(item.get("title", ""))[:100])
+        log.info("خبر منتشر شد از %s: %s", source, clean_text(item.get("title", ""))[:100])
 
         if sent < count:
             time.sleep(POST_DELAY_SECONDS)
@@ -604,9 +676,11 @@ def command_help() -> str:
         "/auto off — خاموش‌کردن انتشار خودکار\n"
         "/status — نمایش وضعیت ربات\n"
         "/whoami — نمایش شناسهٔ عددی حساب شما\n\n"
-        "⏱ بررسی فرمان‌ها در زمان فعال‌بودن اجرای GitHub تقریباً هر ۳ ثانیه\n"
-        "🖼 عکس/ویدیو: در صورت وجود در RSS یا صفحهٔ منبع، همراه پست می‌آید\n"
-        "📊 سقف انتشار: حداکثر ۲۰۰ خبر در هر ۶۰ دقیقه (۲۰ خبر در هر اجرای زمان‌بندی‌شده)\n"
+        "⏱ بررسی فرمان‌ها در زمان فعال‌بودن اجرای GitHub تقریباً هر ۴ ثانیه\n"
+        "🖼 عکس/ویدیو: فقط اگر خود RSS رسانه داشته باشد؛ در غیر این صورت متن خالص\n"
+        "📰 منابع: چند خبرگزاری فارسی + خوراک‌های موضوعی متنوع از گوگل‌نیوز\n"
+        "🖼 سهم رسانه‌دارها: حداکثر ۴۰٪ پست‌ها؛ بقیه متن خالص\n"
+        "📊 سقف انتشار: حداکثر ۲۰۰ خبر در هر ۶۰ دقیقه (۲۰ خبر در هر اجرا)\n"
         "ℹ️ این روش اجرای زمان‌بندی‌شده است و بین اجراهای GitHub وقفه دارد؛ ربات ۲۴ساعتهٔ پیوسته نیست."
     )
 
@@ -660,7 +734,8 @@ def handle_update(update: dict[str, Any], state: dict[str, Any]) -> int:
             f"انتشار خودکار: {'روشن ✅' if state.get('auto_mode', True) else 'خاموش ⛔'}\n"
             f"پست در ۶۰ دقیقهٔ اخیر: {count}/{POSTS_PER_HOUR}\n"
             f"خبرهای ثبت‌شده برای جلوگیری از تکرار: {total}\n"
-            "بررسی فرمان‌ها: هنگام اجرای GitHub تقریباً هر ۳ ثانیه\n"
+            f"تعداد ناشران در فهرست RSS: {len(RSS_FEEDS)}\n"
+            "بررسی فرمان‌ها: هنگام اجرای GitHub تقریباً هر ۴ ثانیه\n"
             "میزبانی: اجرای زمان‌بندی‌شده با وقفه بین اجراها",
             parse_mode="HTML",
         )
@@ -680,7 +755,7 @@ def handle_update(update: dict[str, Any], state: dict[str, Any]) -> int:
         count = 1
         if args and args[0].isdigit():
             count = max(1, min(MAX_POSTS_PER_RUN, int(args[0])))
-        send_text(chat_id, f"🔎 درخواست حداکثر {count} خبر ثبت شد؛ سقف ۲۰۰ پست در ۶۰ دقیقه و محدودیت هر اجرای GitHub رعایت می‌شود.")
+        send_text(chat_id, f"🔎 درخواست حداکثر {count} خبر ثبت شد؛ سقف ۲۰۰ پست در ۶۰ دقیقه رعایت می‌شود.")
         return count
     return 0
 
